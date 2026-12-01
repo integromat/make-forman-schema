@@ -1,3 +1,4 @@
+import { isDataTableId } from './data-table-id';
 import { isFunctionReference } from './function-reference';
 import type { JSONSchema7 } from 'json-schema';
 import type {
@@ -533,7 +534,12 @@ async function validateFormanValue(
     let actualType: string = typeof value;
     if (actualType === 'object' && Array.isArray(value)) actualType = 'array';
 
-    if (expectedType && expectedType !== actualType && !isPrimitiveIMLExpression(value)) {
+    if (
+        expectedType &&
+        expectedType !== actualType &&
+        !isPrimitiveIMLExpression(value) &&
+        !(normalizedField.type === 'datastore' && isDataTableId(value))
+    ) {
         return {
             valid: false,
             errors: [

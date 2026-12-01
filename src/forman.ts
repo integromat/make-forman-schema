@@ -1,3 +1,4 @@
+import { DATA_TABLE_ID_PATTERN } from './data-table-id';
 import { functionReferencePattern, MAX_FUNCTION_REFERENCE_LENGTH } from './function-reference';
 import type { JSONSchema7, JSONSchema7Definition, JSONSchema7TypeName } from 'json-schema';
 import type {
@@ -107,7 +108,8 @@ const FORMAN_TYPE_MAP: Readonly<Record<string, JSONSchema7['type']>> = {
     hook: 'number',
     device: 'number',
     keychain: 'number',
-    datastore: 'number',
+    // A data store integer, or a Data tables UUID (`DATA_TABLE_ID_PATTERN`, which constrains strings only).
+    datastore: ['number', 'string'],
     aiagent: 'string',
     udt: 'number',
     array: 'array',
@@ -760,6 +762,10 @@ function handleSelectOrPathType(
                 ownName: field.name,
             },
         });
+    }
+
+    if (field.type === 'datastore') {
+        result.pattern = DATA_TABLE_ID_PATTERN;
     }
 
     const { nested, domain } = extractNestedAndDomain(field, context);
