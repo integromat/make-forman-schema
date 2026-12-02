@@ -2,6 +2,21 @@
 
 Conversion and validation utilities for Forman Schema.
 
+## v2.5.0 — `datastore` fields take a Data tables UUID
+
+Once an organization's data stores have moved to Data tables, a `datastore` field can hold a table's UUID: a migrated
+table's UUIDv8, or a UUIDv7 for a table made in Data tables. Data store integers work as before.
+
+- `toJSONSchema` types `datastore` as `['number', 'string']`. With remote options it adds a `pattern` that only a
+  UUIDv7 or UUIDv8 matches, so no other string passes; with static options the list already limits the values. On a
+  multiple field the pattern applies to each item.
+- The validator's type check lets such a UUID through for `datastore`. Option matching is unchanged.
+
+**Upgrading:** consumers reading `schema.type === 'number'` on a `datastore` field should accept the type list. A
+`datastore` field now comes back from `toFormanSchema` as `any` (it was `number`). Whether a UUID is found in the
+options depends on what your `resolveRemote` returns for `api://data-stores`: one that lists only data store integers
+reports a UUID as not found.
+
 ## v2.4.0 — `function` fields
 
 Forman `function` fields (a Make Function picker) are supported in conversion and validation.
