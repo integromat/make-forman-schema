@@ -481,7 +481,7 @@ const result = await validateFormanWithDomains(
 - cert → string
 - collection → object
 - color → string
-- datastore → number
+- datastore → number, or a string holding a Data tables UUID (v7 or v8)
 - date → string
 - email → string
 - file → string

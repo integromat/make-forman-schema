@@ -1,3 +1,4 @@
+import { DATA_TABLE_ID_PATTERN } from './data-table-id';
 import { functionReferencePattern, MAX_FUNCTION_REFERENCE_LENGTH } from './function-reference';
 import type { JSONSchema7, JSONSchema7Definition, JSONSchema7TypeName } from 'json-schema';
 import type {
@@ -107,7 +108,8 @@ const FORMAN_TYPE_MAP: Readonly<Record<string, JSONSchema7['type']>> = {
     hook: 'number',
     device: 'number',
     keychain: 'number',
-    datastore: 'number',
+    // A data store integer, or a Data tables UUID (`DATA_TABLE_ID_PATTERN`, which constrains strings only).
+    datastore: ['number', 'string'],
     aiagent: 'string',
     udt: 'number',
     array: 'array',
@@ -712,10 +714,12 @@ function applyItemBounds(field: FormanSchemaField, schema: JSONSchema7): void {
  * @returns The array schema
  */
 function wrapMultipleSelect(field: FormanSchemaField, select: JSONSchema7): JSONSchema7 {
-    const { type, enum: values, oneOf, title, description, ...rest } = select;
+    const { type, enum: values, oneOf, pattern, title, description, ...rest } = select;
     const items: JSONSchema7 = { type };
     if (values) items.enum = values;
     if (oneOf) items.oneOf = oneOf;
+    // A pattern constrains each chosen value, not the array.
+    if (pattern) items.pattern = pattern;
 
     // Spread copies enumerable own properties, so the `x-fetch` / `x-fetch-options` markers carry over.
     const result: JSONSchema7 = { ...rest, type: 'array', title, description, items };
@@ -769,6 +773,12 @@ function handleSelectOrPathType(
     const singleValue = !isMultipleSelect(field);
 
     if (typeof optionsOrGroups === 'string') {
+        // Remote options leave the value open, so the string a data store may hold is a Data tables UUID only. A static
+        // list already limits the values, and a pattern there would refuse its own '' choice.
+        if (field.type === 'datastore') {
+            result.pattern = DATA_TABLE_ID_PATTERN;
+        }
+
         Object.defineProperty(result, 'x-fetch', {
             configurable: true,
             enumerable: true,
