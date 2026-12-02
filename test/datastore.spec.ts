@@ -30,11 +30,49 @@ describe('datastore type', () => {
         expect(new Ajv({ strict: false }).validate(schema, value)).toBe(expected);
     });
 
-    it('round-trips back to a datastore field', () => {
+    it('round-trips as an untyped field, as no reference type comes back as its own kind', () => {
         const wrapper = toJSONSchema({ name: 'w', type: 'collection', spec: [{ name: 'd', type: 'datastore' }] });
-        const back = toFormanSchema(wrapper) as { spec: { name: string }[] };
+        const back = toFormanSchema(wrapper) as { spec: { name: string; type: string }[] };
 
-        expect(back.spec[0]!.name).toBe('d');
+        expect(back.spec[0]).toMatchObject({ name: 'd', type: 'any' });
+    });
+
+    describe('with static options', () => {
+        const staticSchema = toJSONSchema({
+            name: 'd',
+            type: 'datastore',
+            options: [
+                { value: 1, label: 'a' },
+                { value: 2, label: 'b' },
+            ],
+        });
+
+        it('sets no pattern, so an optional field keeps its empty choice', () => {
+            expect(staticSchema.pattern).toBeUndefined();
+            expect(new Ajv({ strict: false }).validate(staticSchema, '')).toBe(true);
+            expect(new Ajv({ strict: false }).validate(staticSchema, 1)).toBe(true);
+            expect(new Ajv({ strict: false }).validate(staticSchema, 3)).toBe(false);
+        });
+
+        it('keeps the empty choice inside a collection', () => {
+            const wrapper = toJSONSchema({
+                name: 'w',
+                type: 'collection',
+                spec: [{ name: 'd', type: 'datastore', options: [{ value: 1, label: 'a' }] }],
+            });
+
+            expect(new Ajv({ strict: false }).validate(wrapper, { d: '' })).toBe(true);
+        });
+    });
+
+    it('checks each value of a multiple datastore field', () => {
+        const multiple = toJSONSchema({ name: 'd', type: 'datastore', multiple: true });
+        const ajv = new Ajv({ strict: false });
+
+        expect(multiple.pattern).toBeUndefined();
+        expect((multiple.items as JSONSchema7).pattern).toBeDefined();
+        expect(ajv.validate(multiple, [42, NATIVE_TABLE])).toBe(true);
+        expect(ajv.validate(multiple, ['junk'])).toBe(false);
     });
 
     const field = (value: unknown) => ({
