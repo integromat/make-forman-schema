@@ -98,6 +98,8 @@ export type FormanSchemaField = {
     spec?: FormanSchemaField[] | FormanSchemaField;
     /** JSON Schema for `json` typed fields */
     schema?: JSONSchema7;
+    /** Original JSON contract on generated Function input fields; requires appName context. */
+    functionInputSchema?: JSONSchema7;
     /** Hide field behind advanced toggle */
     advanced?: boolean;
     /** Human readable label for the field */
@@ -352,6 +354,8 @@ export type FormanSchemaFieldState = {
  * Options for converting a Forman Schema to JSON Schema
  */
 export type FormanJsonSchemaOptions = {
+    /** Trusted host app identity. Function input contracts are enabled only for make-functions-2. */
+    appName?: string;
     /**
      * Exclude fields marked `advanced: true` from the rendered schema. Defaults to `false`
      * (advanced fields are included and stamped with `x-advanced: true`). When `true`,
@@ -417,6 +421,8 @@ export type FormanExternalValidationResult = {
 };
 
 export type FormanValidationOptions = {
+    /** Trusted host app identity. Function input contracts are enabled only for make-functions-2. */
+    appName?: string;
     /** Unknown fields are not allowed when strict is true */
     strict?: boolean;
     /** Whether to generate states for fields */

@@ -1,3 +1,10 @@
+import {
+    functionInputSchema,
+    hasFunctionInputMapping,
+    matchesFunctionInput,
+    missingFunctionInputs,
+    resolveFunctionInput,
+} from './function-input.js';
 import { isDataTableId } from './data-table-id';
 import { isFunctionReference } from './function-reference';
 import type { JSONSchema7 } from 'json-schema';
@@ -63,6 +70,7 @@ function unresolvedOptionIsTolerable(field: FormanSchemaField, root: DomainRoot,
  * Context for schema validation operations
  */
 export interface ValidationContext {
+    appName?: string;
     /** Current domain */
     domain: string;
     /** Domain roots */
@@ -338,6 +346,7 @@ export async function validateFormanWithDomainsInternal(
                     });
                 },
                 validateJson: options?.validateJson,
+                appName: options?.appName,
             },
         );
         errors.push(...result.errors);
@@ -479,6 +488,64 @@ async function validateFormanValue(
 
     // Normalize field type (handle prefixed types)
     const normalizedField = normalizeFormanFieldType(field);
+
+    const inputSchema =
+        context.path.length === 1 && (context.domain === 'expect' || context.domain === 'default')
+            ? functionInputSchema(normalizedField, context.appName)
+            : undefined;
+    if (inputSchema) {
+        if (value === undefined) {
+            return {
+                valid: !normalizedField.required || !!context.suppressRequired,
+                errors:
+                    normalizedField.required && !context.suppressRequired
+                        ? [{ domain: context.domain, path: context.path.join('.'), message: 'Field is mandatory.' }]
+                        : [],
+                warnings: [],
+            };
+        }
+        const hasMapping = hasFunctionInputMapping(value, containsIMLExpression);
+        if (hasMapping && (normalizedField.mappable === false || !context.roots[context.domain]!.allowDynamicValues)) {
+            return {
+                valid: false,
+                errors: [
+                    {
+                        domain: context.domain,
+                        path: context.path.join('.'),
+                        message: 'Value contains prohibited IML expression.',
+                    },
+                ],
+                warnings: [],
+            };
+        }
+        const resolvedInput = resolveFunctionInput(inputSchema as Record<string, unknown>, value, hasMapping);
+        const valid = matchesFunctionInput(
+            inputSchema as Record<string, unknown>,
+            resolvedInput,
+            hasMapping ? item => typeof item === 'string' && containsIMLExpression(item) : undefined,
+        );
+        if (hasMapping && valid && isEditableType(normalizedField.type)) {
+            context.roots[context.domain]!.fieldStates.push({ path: [...context.path], state: { mode: 'edit' } });
+        }
+        return {
+            valid,
+            errors: valid
+                ? []
+                : [
+                      ...missingFunctionInputs(inputSchema as Record<string, unknown>, resolvedInput).map(path => ({
+                          domain: context.domain,
+                          path: [...context.path, ...path].join('.'),
+                          message: 'Field is mandatory.',
+                      })),
+                      {
+                          domain: context.domain,
+                          path: context.path.join('.'),
+                          message: 'Value does not match the Function input contract.',
+                      },
+                  ],
+            warnings: [],
+        };
+    }
 
     // Same fillable predicate as BlueprintValidator's `useDefaults` (and the builder UI it cites),
     // hence `=== undefined` rather than `== null`: an explicit `null` stays a provided value. A
