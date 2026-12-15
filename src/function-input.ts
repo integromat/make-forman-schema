@@ -110,6 +110,12 @@ function isJson(value: unknown): boolean {
         ) {
             return false;
         }
+        if (
+            ['__proto__', 'constructor', 'prototype', '__super__'].some(key =>
+                Object.hasOwn(current.value as object, key),
+            )
+        )
+            return false;
         const children = Array.isArray(current.value) ? current.value : Object.values(current.value);
         for (const child of children) {
             pending.push({ value: child, depth: current.depth + 1 });
@@ -257,13 +263,43 @@ function matchesSchema(
     return true;
 }
 
+// Reserved property names remain unsupported by Functions; ordinary text is unaffected (AX-66).
+export function hasUnsupportedFunctionProperty(value: unknown): boolean {
+    const pending = [value];
+    const seen = new Set<object>();
+    while (pending.length > 0) {
+        const current = pending.pop();
+        if (current === null || typeof current !== 'object' || seen.has(current)) continue;
+        if (['__proto__', 'constructor', 'prototype', '__super__'].some(key => Object.hasOwn(current, key)))
+            return true;
+        seen.add(current);
+        pending.push(...Object.values(current));
+    }
+    return false;
+}
+
+export function hasUnsupportedFunctionInput(schema: Record<string, unknown>, value: unknown): boolean {
+    if (hasUnsupportedFunctionProperty(schema) || hasUnsupportedFunctionProperty(value)) return true;
+    if (typeof value !== 'string' || matchesFunctionInput(schema, value)) return false;
+    try {
+        return hasUnsupportedFunctionProperty(JSON.parse(value));
+    } catch {
+        return false;
+    }
+}
+
 export function matchesFunctionInput(
     schema: Record<string, unknown>,
     value: unknown,
     isMapped?: (value: unknown) => boolean,
 ): boolean {
     try {
-        return isJson(value) && matchesSchema(schema, schema, value, 0, isMapped);
+        return (
+            !hasUnsupportedFunctionProperty(value) &&
+            !hasUnsupportedFunctionProperty(schema) &&
+            isJson(value) &&
+            matchesSchema(schema, schema, value, 0, isMapped)
+        );
     } catch {
         return false;
     }
@@ -310,7 +346,7 @@ export function resolveFunctionInput(
     try {
         const parsed: unknown = JSON.parse(value);
         // Store JSON structures before IML runs so mapped quotes, objects and numbers keep their types (AX-66).
-        return (containsMapping && parsed !== null && typeof parsed === 'object') ||
+        return (containsMapping && parsed !== null && typeof parsed === 'object' && isJson(parsed)) ||
             matchesFunctionInput(schema, parsed)
             ? parsed
             : value;

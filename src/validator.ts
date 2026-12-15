@@ -1,6 +1,7 @@
 import {
     functionInputSchema,
     hasFunctionInputMapping,
+    hasUnsupportedFunctionInput,
     matchesFunctionInput,
     missingFunctionInputs,
     resolveFunctionInput,
@@ -519,11 +520,14 @@ async function validateFormanValue(
             };
         }
         const resolvedInput = resolveFunctionInput(inputSchema as Record<string, unknown>, value, hasMapping);
-        const valid = matchesFunctionInput(
-            inputSchema as Record<string, unknown>,
-            resolvedInput,
-            hasMapping ? item => typeof item === 'string' && containsIMLExpression(item) : undefined,
-        );
+        const unsupportedProperty = hasUnsupportedFunctionInput(inputSchema as Record<string, unknown>, value);
+        const valid =
+            !unsupportedProperty &&
+            matchesFunctionInput(
+                inputSchema as Record<string, unknown>,
+                resolvedInput,
+                hasMapping ? item => typeof item === 'string' && containsIMLExpression(item) : undefined,
+            );
         if (hasMapping && valid && isEditableType(normalizedField.type)) {
             context.roots[context.domain]!.fieldStates.push({ path: [...context.path], state: { mode: 'edit' } });
         }
@@ -540,7 +544,9 @@ async function validateFormanValue(
                       {
                           domain: context.domain,
                           path: context.path.join('.'),
-                          message: 'Value does not match the Function input contract.',
+                          message: unsupportedProperty
+                              ? 'Functions do not support these property names: __proto__, constructor, prototype, __super__.'
+                              : 'Value does not match the Function input contract.',
                       },
                   ],
             warnings: [],

@@ -34,6 +34,35 @@ const options: FormanValidationOptions = {
 };
 
 describe('scoped Function input contracts', () => {
+    it.each(
+        ['__proto__', 'constructor', 'prototype', '__super__'].flatMap(key => [
+            JSON.stringify({ [key]: 1 }),
+            JSON.stringify({ nested: [{ [key]: '{{1.value}}' }] }),
+        ]),
+    )('rejects unsupported property names in typed and mapped JSON: %s', async text => {
+        for (const data of [text, JSON.parse(text)]) {
+            const result = await validateForman(
+                { data },
+                [{ name: 'data', type: 'any', functionInputSchema: { type: 'object' } }],
+                { appName: 'make-functions-2', allowDynamicValues: true },
+            );
+            expect(result.valid).toBe(false);
+            expect(result.errors.some(error => error.message.includes('__proto__'))).toBe(true);
+        }
+    });
+    it.each(['__proto__', 'constructor', 'prototype', '__super__'])(
+        'preserves %s as ordinary string content',
+        async key => {
+            const data = { label: key, text: JSON.stringify({ [key]: 1 }) };
+            const result = await validateForman(
+                { data },
+                [{ name: 'data', type: 'any', functionInputSchema: { type: 'object' } }],
+                options,
+            );
+            expect(result.valid).toBe(true);
+            expect(result.normalizedValues.default).toEqual({ data });
+        },
+    );
     it('converts the original contract instead of generic control constraints', () => {
         expect(toJSONSchema(field, options)).toEqual(contract);
         const validate = new Ajv2020({ strict: false }).compile(toJSONSchema(field, options));
