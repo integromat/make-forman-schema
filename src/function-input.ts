@@ -55,21 +55,45 @@ const isExactMultipleOf = (value: number, multipleOf: number): boolean => {
 const isObject = (value: unknown): value is Record<string, unknown> =>
     value !== null && typeof value === 'object' && !Array.isArray(value);
 
-function equalJson(left: unknown, right: unknown, isMapped?: (value: unknown) => boolean): boolean {
-    if (isMapped?.(right)) return true;
-    if (left === right) {
-        return true;
+// Undefined means the result depends on an unresolved mapping.
+type Match = boolean | undefined;
+const everyMatch = (results: Match[]): Match =>
+    results.includes(false) ? false : results.includes(undefined) ? undefined : true;
+const someMatch = (results: Match[]): Match =>
+    results.includes(true) ? true : results.includes(undefined) ? undefined : false;
+
+// Only classify the outer expression here; shared IML parsing remains unchanged.
+function isWholeMapping(value: unknown): boolean {
+    if (typeof value !== 'string' || !value.startsWith('{{')) return false;
+    let quote: string | undefined;
+    for (let index = 2; index < value.length - 1; index += 1) {
+        const character = value[index];
+        if (quote) {
+            if (character === '\\') index += 1;
+            else if (character === quote) quote = undefined;
+        } else if (character === '"' || character === "'") {
+            quote = character;
+        } else if (character === '}' && value[index + 1] === '}') {
+            return index === value.length - 2;
+        }
     }
+    return false;
+}
+
+function equalJson(left: unknown, right: unknown, isMapped?: (value: unknown) => boolean): Match {
+    if (isMapped?.(right)) return isWholeMapping(right) || typeof left === 'string' ? undefined : false;
+    if (left === right) return true;
     if (Array.isArray(left) && Array.isArray(right)) {
-        return left.length === right.length && left.every((value, index) => equalJson(value, right[index], isMapped));
+        return (
+            left.length === right.length &&
+            everyMatch(left.map((value, index) => equalJson(value, right[index], isMapped)))
+        );
     }
-    if (!isObject(left) || !isObject(right)) {
-        return false;
-    }
+    if (!isObject(left) || !isObject(right)) return false;
     const keys = Object.keys(left);
     return (
         keys.length === Object.keys(right).length &&
-        keys.every(key => Object.hasOwn(right, key) && equalJson(left[key], right[key], isMapped))
+        everyMatch(keys.map(key => Object.hasOwn(right, key) && equalJson(left[key], right[key], isMapped)))
     );
 }
 
@@ -81,7 +105,7 @@ export function hasFunctionInputMapping(value: unknown, isMapped: (value: unknow
         if (isMapped(current)) return true;
         if (current !== null && typeof current === 'object' && !seen.has(current)) {
             seen.add(current);
-            pending.push(...Object.values(current));
+            for (const child of Object.values(current)) pending.push(child);
         }
     }
     return false;
@@ -150,26 +174,33 @@ function matchesSchema(
     value: unknown,
     depth = 0,
     isMapped?: (value: unknown) => boolean,
-): boolean {
-    if (isMapped?.(value)) return true;
+): Match {
+    if (isMapped?.(value) && isWholeMapping(value)) return undefined;
+    const interpolated = !!isMapped?.(value);
+    // Native admission also accepts JSON text at the input root. A template with a
+    // possible JSON prefix must remain deferred until IML has produced its value.
+    if (interpolated && depth === 0 && typeof value === 'string') {
+        const prefix = value.slice(0, value.indexOf('{{')).trimStart();
+        const literalPrefix = ['true', 'false', 'null'].some(
+            literal => literal.startsWith(prefix) || literal === prefix.trimEnd(),
+        );
+        if (!prefix || /^[{["\-0-9]/.test(prefix) || literalPrefix) return undefined;
+    }
     if (depth > 128) {
         return false;
     }
-    const matches = (child: unknown, candidate: unknown = value): boolean =>
+    const results: Match[] = [];
+    const matches = (child: unknown, candidate: unknown = value): Match =>
         isObject(child) && matchesSchema(root, child, candidate, depth + 1, isMapped);
     if (schema.$ref !== undefined) {
         if (typeof schema.$ref !== 'string' || !schema.$ref.startsWith('#/$defs/')) {
             return false;
         }
         const name = schema.$ref.slice('#/$defs/'.length);
-        if (
-            /[/~%]/.test(name) ||
-            !isObject(root.$defs) ||
-            !Object.hasOwn(root.$defs, name) ||
-            !matches(root.$defs[name])
-        ) {
+        if (/[/~%]/.test(name) || !isObject(root.$defs) || !Object.hasOwn(root.$defs, name)) {
             return false;
         }
+        results.push(matches(root.$defs[name]));
     }
     if (
         schema.type !== undefined &&
@@ -179,22 +210,17 @@ function matchesSchema(
     ) {
         return false;
     }
-    if (Object.hasOwn(schema, 'const') && !equalJson(schema.const, value, isMapped)) {
-        return false;
-    }
-    if (Array.isArray(schema.enum) && !schema.enum.some(candidate => equalJson(candidate, value, isMapped))) {
-        return false;
-    }
-    if (Array.isArray(schema.allOf) && !schema.allOf.every(child => matches(child))) {
-        return false;
-    }
-    if (Array.isArray(schema.anyOf) && !schema.anyOf.some(child => matches(child))) {
-        return false;
-    }
+    if (Object.hasOwn(schema, 'const')) results.push(equalJson(schema.const, value, isMapped));
+    if (Array.isArray(schema.enum))
+        results.push(someMatch(schema.enum.map(candidate => equalJson(candidate, value, isMapped))));
+    if (Array.isArray(schema.allOf)) results.push(everyMatch(schema.allOf.map(child => matches(child))));
+    if (Array.isArray(schema.anyOf)) results.push(someMatch(schema.anyOf.map(child => matches(child))));
     if (Array.isArray(schema.oneOf)) {
-        const matchingBranches = schema.oneOf.filter(child => matches(child)).length;
-        const unresolved = isMapped && hasFunctionInputMapping(value, isMapped);
-        if (matchingBranches === 0 || (!unresolved && matchingBranches !== 1)) return false;
+        const branches = schema.oneOf.map(child => matches(child));
+        const definiteMatches = branches.filter(result => result === true).length;
+        const unresolved = branches.includes(undefined);
+        if (definiteMatches > 1 || (definiteMatches === 0 && !unresolved)) return false;
+        results.push(unresolved ? undefined : true);
     }
     if (typeof value === 'number') {
         if (typeof schema.minimum === 'number' && value < schema.minimum) {
@@ -213,7 +239,9 @@ function matchesSchema(
             return false;
         }
     }
-    if (typeof value === 'string') {
+    if (interpolated && (typeof schema.minLength === 'number' || typeof schema.maxLength === 'number')) {
+        results.push(undefined);
+    } else if (typeof value === 'string') {
         const length = [...value].length;
         if (typeof schema.minLength === 'number' && length < schema.minLength) {
             return false;
@@ -229,9 +257,7 @@ function matchesSchema(
         if (typeof schema.maxItems === 'number' && value.length > schema.maxItems) {
             return false;
         }
-        if (schema.items !== undefined && !value.every(item => matches(schema.items, item))) {
-            return false;
-        }
+        if (schema.items !== undefined) results.push(everyMatch(value.map(item => matches(schema.items, item))));
     }
     if (isObject(value)) {
         const keys = Object.keys(value);
@@ -249,18 +275,15 @@ function matchesSchema(
         }
         for (const key of keys) {
             if (isObject(schema.properties) && Object.hasOwn(schema.properties, key)) {
-                if (!matches(schema.properties[key], value[key])) {
-                    return false;
-                }
-            } else if (
-                schema.additionalProperties === false ||
-                (isObject(schema.additionalProperties) && !matches(schema.additionalProperties, value[key]))
-            ) {
+                results.push(matches(schema.properties[key], value[key]));
+            } else if (schema.additionalProperties === false) {
                 return false;
+            } else if (isObject(schema.additionalProperties)) {
+                results.push(matches(schema.additionalProperties, value[key]));
             }
         }
     }
-    return true;
+    return everyMatch(results);
 }
 
 // Reserved property names remain unsupported by Functions; ordinary text is unaffected (AX-66).
@@ -273,7 +296,7 @@ export function hasUnsupportedFunctionProperty(value: unknown): boolean {
         if (['__proto__', 'constructor', 'prototype', '__super__'].some(key => Object.hasOwn(current, key)))
             return true;
         seen.add(current);
-        pending.push(...Object.values(current));
+        for (const child of Object.values(current)) pending.push(child);
     }
     return false;
 }
@@ -298,7 +321,7 @@ export function matchesFunctionInput(
             !hasUnsupportedFunctionProperty(value) &&
             !hasUnsupportedFunctionProperty(schema) &&
             isJson(value) &&
-            matchesSchema(schema, schema, value, 0, isMapped)
+            matchesSchema(schema, schema, value, 0, isMapped) !== false
         );
     } catch {
         return false;

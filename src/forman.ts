@@ -40,6 +40,8 @@ export interface ConversionContext {
     tail: string[];
     /** Path of parameters in nested collections */
     path: string[];
+    /** Path of the enclosing explicit domain root. */
+    domainRootPath?: string[];
     /** Domain roots */
     roots: Record<string, DomainRoot>;
     /**
@@ -296,7 +298,11 @@ const compositeHandlers: Record<
  */
 export function toJSONSchemaInternal(field: FormanSchemaField, context: ConversionContext): JSONSchema7 {
     const inputSchema = functionInputSchema(field, context.appName);
-    if (inputSchema && (context.path.length === 0 || (context.path.length === 1 && context.path[0] === 'mapper'))) {
+    if (
+        inputSchema &&
+        (context.path.length === 0 ||
+            (context.domain === 'expect' && context.path.length === context.domainRootPath?.length))
+    ) {
         // Put local definitions at the document root so references stay valid inside a module schema.
         const schema = structuredClone(inputSchema);
         const definitions = (schema as JSONSchema7 & { $defs?: Record<string, JSONSchema7> }).$defs;
@@ -507,6 +513,7 @@ function handleCollectionType(field: FormanSchemaField, result: JSONSchema7, con
         const subSchema = toJSONSchemaInternal(subField, {
             ...context,
             domain: (field['x-domain-root'] as string) || context.domain,
+            domainRootPath: field['x-domain-root'] ? collectionPath : context.domainRootPath,
             tail: tail || context.tail,
             path: collectionPath,
             addConditionalFields: (name: string, value: FormanSchemaValue, nested: JSONSchema7 | string) => {

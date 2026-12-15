@@ -491,9 +491,29 @@ async function validateFormanValue(
     const normalizedField = normalizeFormanFieldType(field);
 
     const inputSchema =
-        context.path.length === 1 && (context.domain === 'expect' || context.domain === 'default')
+        context.path.length === 1 &&
+        (context.domain === (context.domainAliases.expect ?? 'expect') || context.domain === 'default')
             ? functionInputSchema(normalizedField, context.appName)
             : undefined;
+    // Function contracts distinguish omitted input from provided null/empty strings.
+    // Other fields retain Blueprint's existing fillable predicate.
+    if (
+        context.fillDefaults != null &&
+        !context.suppressRequired &&
+        (value === undefined || (!inputSchema && value === '')) &&
+        (context.fillDefaults === 'always' || normalizedField.required)
+    ) {
+        const fillable = normalizedField.default;
+        if (inputSchema ? fillable !== undefined : fillable != null && fillable !== '') {
+            // `default` is typed as a primitive, but schemas are JSON at source: a runtime object or
+            // array default is cloned so the result never aliases the schema's own default instance.
+            const filled =
+                isObject(fillable) || Array.isArray(fillable) ? structuredClone<unknown>(fillable) : fillable;
+            value = filled;
+            context.roots[context.domain]!.appliedDefaults.push({ path: [...context.path], value: filled });
+        }
+    }
+
     if (inputSchema) {
         if (value === undefined) {
             return {
@@ -551,27 +571,6 @@ async function validateFormanValue(
                   ],
             warnings: [],
         };
-    }
-
-    // Same fillable predicate as BlueprintValidator's `useDefaults` (and the builder UI it cites),
-    // hence `=== undefined` rather than `== null`: an explicit `null` stays a provided value. A
-    // `null`/`''` default could not satisfy a required check, and on an optional field it is
-    // indistinguishable from the omission itself.
-    if (
-        context.fillDefaults != null &&
-        !context.suppressRequired &&
-        (value === undefined || value === '') &&
-        (context.fillDefaults === 'always' || normalizedField.required)
-    ) {
-        const fillable = normalizedField.default;
-        if (fillable != null && fillable !== '') {
-            // `default` is typed as a primitive, but schemas are JSON at source: a runtime object or
-            // array default is cloned so the result never aliases the schema's own default instance.
-            const filled =
-                isObject(fillable) || Array.isArray(fillable) ? structuredClone<unknown>(fillable) : fillable;
-            value = filled;
-            context.roots[context.domain]!.appliedDefaults.push({ path: [...context.path], value: filled });
-        }
     }
 
     if (normalizedField.required && !context.suppressRequired && (value == null || value === '')) {
