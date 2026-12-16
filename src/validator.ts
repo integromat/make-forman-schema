@@ -3,7 +3,7 @@ import {
     hasFunctionInputMapping,
     hasUnsupportedFunctionInput,
     matchesFunctionInput,
-    missingFunctionInputs,
+    functionInputIssues,
     resolveFunctionInput,
 } from './function-input.js';
 import { isDataTableId } from './data-table-id';
@@ -440,6 +440,38 @@ export async function validateFormanWithDomainsInternal(
 
 const MSG_FIELD_TYPE_REQUIRED = 'Field type is required.';
 
+/** Collect display states from generated Function controls without generic coercion or validation. */
+function functionInputStates(
+    field: FormanSchemaField,
+    value: unknown,
+    path: (string | number)[],
+): DomainRoot['fieldStates'] {
+    if (containsIMLExpression(value)) {
+        return isEditableType(field.type) ? [{ path, state: { mode: 'edit' } }] : [];
+    }
+    if (field.type === 'collection' && isObject<Record<string, unknown>>(value) && Array.isArray(field.spec)) {
+        return field.spec.flatMap(child =>
+            child.name && Object.hasOwn(value, child.name)
+                ? functionInputStates(child, value[child.name], [...path, child.name])
+                : [],
+        );
+    }
+    if (field.type === 'array' && Array.isArray(value) && field.spec) {
+        const itemField: FormanSchemaField = Array.isArray(field.spec)
+            ? { type: 'collection', spec: field.spec }
+            : field.spec;
+        return value.flatMap((item, index) => functionInputStates(itemField, item, [...path, index]));
+    }
+    if (['select', 'radio', 'list'].includes(field.type)) {
+        const options = isObject<FormanSchemaExtendedOptions>(field.options) ? field.options.store : field.options;
+        const item = Array.isArray(options)
+            ? findValueInSelectOptions(field, value, options as FormanSchemaSelectOptionsStore)
+            : undefined;
+        if (item?.label) return [{ path, state: { mode: 'chose', label: item.label } }];
+    }
+    return [];
+}
+
 /**
  * Validates a Forman value against a schema
  * @param value The value to validate
@@ -548,27 +580,33 @@ async function validateFormanValue(
                 resolvedInput,
                 hasMapping ? item => typeof item === 'string' && containsIMLExpression(item) : undefined,
             );
-        if (hasMapping && valid && isEditableType(normalizedField.type)) {
-            context.roots[context.domain]!.fieldStates.push({ path: [...context.path], state: { mode: 'edit' } });
+        if (valid) {
+            for (const state of functionInputStates(normalizedField, resolvedInput, context.path)) {
+                context.roots[context.domain]!.fieldStates.push(state);
+            }
         }
+        const issues = valid
+            ? []
+            : unsupportedProperty
+              ? [
+                    {
+                        path: [],
+                        message:
+                            'Functions do not support these property names: __proto__, constructor, prototype, __super__.',
+                    },
+                ]
+              : functionInputIssues(
+                    inputSchema as Record<string, unknown>,
+                    resolvedInput,
+                    hasMapping ? item => typeof item === 'string' && containsIMLExpression(item) : undefined,
+                );
         return {
             valid,
-            errors: valid
-                ? []
-                : [
-                      ...missingFunctionInputs(inputSchema as Record<string, unknown>, resolvedInput).map(path => ({
-                          domain: context.domain,
-                          path: [...context.path, ...path].join('.'),
-                          message: 'Field is mandatory.',
-                      })),
-                      {
-                          domain: context.domain,
-                          path: context.path.join('.'),
-                          message: unsupportedProperty
-                              ? 'Functions do not support these property names: __proto__, constructor, prototype, __super__.'
-                              : 'Value does not match the Function input contract.',
-                      },
-                  ],
+            errors: issues.map(issue => ({
+                domain: context.domain,
+                path: [...context.path, ...issue.path].join('.'),
+                message: issue.message,
+            })),
             warnings: [],
         };
     }

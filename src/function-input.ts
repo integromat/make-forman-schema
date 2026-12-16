@@ -111,20 +111,38 @@ export function hasFunctionInputMapping(value: unknown, isMapped: (value: unknow
     return false;
 }
 
-function isJson(value: unknown): boolean {
+type FunctionInputIssue = {
+    path: (string | number)[];
+    keyword: string;
+    message: string;
+};
+
+type ReportIssue = (issue: FunctionInputIssue) => void;
+
+// Match Core's JSON_VALUE_LIMITS in services/function/lib/common/schema-contract.ts.
+const JSON_VALUE_LIMITS = { maximumNodes: 10_000, maximumDepth: 64 } as const;
+
+function isJson(value: unknown, report?: ReportIssue): boolean {
+    const fail = (keyword: string, message: string): false => {
+        report?.({ path: [], keyword, message });
+        return false;
+    };
     const pending = [{ value, depth: 1 }];
     let nodes = 0;
     while (pending.length > 0) {
         const current = pending.pop()!;
-        if (++nodes > 10_000 || current.depth > 64) {
-            return false;
+        if (++nodes > JSON_VALUE_LIMITS.maximumNodes) {
+            return fail('nodes', `Function input exceeds the maximum of ${JSON_VALUE_LIMITS.maximumNodes} JSON nodes.`);
+        }
+        if (current.depth > JSON_VALUE_LIMITS.maximumDepth) {
+            return fail('depth', `Function input exceeds the maximum JSON depth of ${JSON_VALUE_LIMITS.maximumDepth}.`);
         }
         if (current.value === null || typeof current.value === 'string' || typeof current.value === 'boolean') {
             continue;
         }
         if (typeof current.value === 'number') {
             if (!Number.isFinite(current.value)) {
-                return false;
+                return fail('type', 'Function input must contain only JSON values (numbers must be finite).');
             }
             continue;
         }
@@ -132,14 +150,17 @@ function isJson(value: unknown): boolean {
             !Array.isArray(current.value) &&
             (!isObject(current.value) || ![Object.prototype, null].includes(Object.getPrototypeOf(current.value)))
         ) {
-            return false;
+            return fail('type', 'Function input must contain only JSON values.');
         }
         if (
             ['__proto__', 'constructor', 'prototype', '__super__'].some(key =>
                 Object.hasOwn(current.value as object, key),
             )
         )
-            return false;
+            return fail(
+                'property',
+                'Functions do not support these property names: __proto__, constructor, prototype, __super__.',
+            );
         const children = Array.isArray(current.value) ? current.value : Object.values(current.value);
         for (const child of children) {
             pending.push({ value: child, depth: current.depth + 1 });
@@ -167,14 +188,23 @@ const typeMatches = (type: unknown, value: unknown): boolean => {
     }
 };
 
-/** Interpret the Function service's supported JSON Schema keywords without CSP-blocked code generation. */
+/**
+ * Interpret Core's schemaKeywords allowlist (services/function/lib/common/schema-contract.ts).
+ * Authoring rejects other keywords before exposing a contract; this is not a general JSON Schema validator.
+ */
 function matchesSchema(
     root: Record<string, unknown>,
     schema: Record<string, unknown>,
     value: unknown,
     depth = 0,
     isMapped?: (value: unknown) => boolean,
+    report?: ReportIssue,
+    path: (string | number)[] = [],
 ): Match {
+    const fail = (keyword: string, message: string, failurePath = path): false => {
+        report?.({ path: failurePath, keyword, message });
+        return false;
+    };
     if (isMapped?.(value) && isWholeMapping(value)) return undefined;
     const interpolated = !!isMapped?.(value);
     // Native admission also accepts JSON text at the input root. A template with a
@@ -187,18 +217,18 @@ function matchesSchema(
         if (!prefix || /^[{["\-0-9]/.test(prefix) || literalPrefix) return undefined;
     }
     if (depth > 128) {
-        return false;
+        return fail('depth', 'Function input contract exceeds the supported validation depth.');
     }
     const results: Match[] = [];
-    const matches = (child: unknown, candidate: unknown = value): Match =>
-        isObject(child) && matchesSchema(root, child, candidate, depth + 1, isMapped);
+    const matches = (child: unknown, candidate: unknown = value, childPath = path, childReport = report): Match =>
+        isObject(child) && matchesSchema(root, child, candidate, depth + 1, isMapped, childReport, childPath);
     if (schema.$ref !== undefined) {
         if (typeof schema.$ref !== 'string' || !schema.$ref.startsWith('#/$defs/')) {
-            return false;
+            return fail('$ref', 'Function input contract contains an unsupported reference.');
         }
         const name = schema.$ref.slice('#/$defs/'.length);
         if (/[/~%]/.test(name) || !isObject(root.$defs) || !Object.hasOwn(root.$defs, name)) {
-            return false;
+            return fail('$ref', 'Function input contract contains an unresolved reference.');
         }
         results.push(matches(root.$defs[name]));
     }
@@ -208,35 +238,48 @@ function matchesSchema(
             ? schema.type.some(type => typeMatches(type, value))
             : typeMatches(schema.type, value))
     ) {
-        return false;
+        return fail('type', `Must be of type ${Array.isArray(schema.type) ? schema.type.join(' or ') : schema.type}.`);
     }
-    if (Object.hasOwn(schema, 'const')) results.push(equalJson(schema.const, value, isMapped));
-    if (Array.isArray(schema.enum))
-        results.push(someMatch(schema.enum.map(candidate => equalJson(candidate, value, isMapped))));
+    if (Object.hasOwn(schema, 'const')) {
+        const result = equalJson(schema.const, value, isMapped);
+        if (result === false) return fail('const', 'Must equal the value specified by const.');
+        results.push(result);
+    }
+    if (Array.isArray(schema.enum)) {
+        const result = someMatch(schema.enum.map(candidate => equalJson(candidate, value, isMapped)));
+        if (result === false) return fail('enum', 'Must be one of the values specified by enum.');
+        results.push(result);
+    }
     if (Array.isArray(schema.allOf)) results.push(everyMatch(schema.allOf.map(child => matches(child))));
-    if (Array.isArray(schema.anyOf)) results.push(someMatch(schema.anyOf.map(child => matches(child))));
+    if (Array.isArray(schema.anyOf)) {
+        // A failing alternative must not leak an error when another alternative matches.
+        const result = someMatch(schema.anyOf.map(child => matches(child, value, path, () => {})));
+        if (result === false) return fail('anyOf', 'Must match at least one anyOf alternative.');
+        results.push(result);
+    }
     if (Array.isArray(schema.oneOf)) {
-        const branches = schema.oneOf.map(child => matches(child));
+        const branches = schema.oneOf.map(child => matches(child, value, path, () => {}));
         const definiteMatches = branches.filter(result => result === true).length;
         const unresolved = branches.includes(undefined);
-        if (definiteMatches > 1 || (definiteMatches === 0 && !unresolved)) return false;
+        if (definiteMatches > 1 || (definiteMatches === 0 && !unresolved))
+            return fail('oneOf', 'Must match exactly one oneOf alternative.');
         results.push(unresolved ? undefined : true);
     }
     if (typeof value === 'number') {
         if (typeof schema.minimum === 'number' && value < schema.minimum) {
-            return false;
+            return fail('minimum', `Must be >= ${schema.minimum}.`);
         }
         if (typeof schema.maximum === 'number' && value > schema.maximum) {
-            return false;
+            return fail('maximum', `Must be <= ${schema.maximum}.`);
         }
         if (typeof schema.exclusiveMinimum === 'number' && value <= schema.exclusiveMinimum) {
-            return false;
+            return fail('exclusiveMinimum', `Must be > ${schema.exclusiveMinimum}.`);
         }
         if (typeof schema.exclusiveMaximum === 'number' && value >= schema.exclusiveMaximum) {
-            return false;
+            return fail('exclusiveMaximum', `Must be < ${schema.exclusiveMaximum}.`);
         }
         if (typeof schema.multipleOf === 'number' && !isExactMultipleOf(value, schema.multipleOf)) {
-            return false;
+            return fail('multipleOf', `Must be a multiple of ${schema.multipleOf}.`);
         }
     }
     if (interpolated && (typeof schema.minLength === 'number' || typeof schema.maxLength === 'number')) {
@@ -244,42 +287,44 @@ function matchesSchema(
     } else if (typeof value === 'string') {
         const length = [...value].length;
         if (typeof schema.minLength === 'number' && length < schema.minLength) {
-            return false;
+            return fail('minLength', `Must contain at least ${schema.minLength} characters.`);
         }
         if (typeof schema.maxLength === 'number' && length > schema.maxLength) {
-            return false;
+            return fail('maxLength', `Must contain at most ${schema.maxLength} characters.`);
         }
     }
     if (Array.isArray(value)) {
         if (typeof schema.minItems === 'number' && value.length < schema.minItems) {
-            return false;
+            return fail('minItems', `Must contain at least ${schema.minItems} items.`);
         }
         if (typeof schema.maxItems === 'number' && value.length > schema.maxItems) {
-            return false;
+            return fail('maxItems', `Must contain at most ${schema.maxItems} items.`);
         }
-        if (schema.items !== undefined) results.push(everyMatch(value.map(item => matches(schema.items, item))));
+        if (schema.items !== undefined)
+            results.push(everyMatch(value.map((item, index) => matches(schema.items, item, [...path, index]))));
     }
     if (isObject(value)) {
         const keys = Object.keys(value);
         if (typeof schema.minProperties === 'number' && keys.length < schema.minProperties) {
-            return false;
+            return fail('minProperties', `Must contain at least ${schema.minProperties} properties.`);
         }
         if (typeof schema.maxProperties === 'number' && keys.length > schema.maxProperties) {
-            return false;
+            return fail('maxProperties', `Must contain at most ${schema.maxProperties} properties.`);
         }
         if (
             Array.isArray(schema.required) &&
             schema.required.some(name => typeof name !== 'string' || !Object.hasOwn(value, name))
         ) {
-            return false;
+            const missing = schema.required.find(name => typeof name !== 'string' || !Object.hasOwn(value, name));
+            return fail('required', 'Field is mandatory.', typeof missing === 'string' ? [...path, missing] : path);
         }
         for (const key of keys) {
             if (isObject(schema.properties) && Object.hasOwn(schema.properties, key)) {
-                results.push(matches(schema.properties[key], value[key]));
+                results.push(matches(schema.properties[key], value[key], [...path, key]));
             } else if (schema.additionalProperties === false) {
-                return false;
+                return fail('additionalProperties', 'Additional properties are not allowed.', [...path, key]);
             } else if (isObject(schema.additionalProperties)) {
-                results.push(matches(schema.additionalProperties, value[key]));
+                results.push(matches(schema.additionalProperties, value[key], [...path, key]));
             }
         }
     }
@@ -326,6 +371,51 @@ export function matchesFunctionInput(
     } catch {
         return false;
     }
+}
+
+/** Diagnose a rejected value without changing JSON admission or mapping behavior. */
+export function functionInputIssues(
+    schema: Record<string, unknown>,
+    value: unknown,
+    isMapped?: (value: unknown) => boolean,
+): FunctionInputIssue[] {
+    let issue: FunctionInputIssue | undefined;
+    const report: ReportIssue = failure => {
+        issue ??= failure;
+    };
+    const inspect = (candidate: unknown): void => {
+        try {
+            if (isJson(candidate, report)) matchesSchema(schema, schema, candidate, 0, isMapped, report);
+        } catch {
+            report({ path: [], keyword: 'contract', message: 'Value does not match the Function input contract.' });
+        }
+    };
+    inspect(value);
+    // Admission may have retained rejected JSON text. Diagnose its contents for object/array inputs,
+    // but do not parse a string whose own type was accepted (for example a failing string enum).
+    if (typeof value === 'string' && issue?.keyword === 'type' && issue.path.length === 0) {
+        try {
+            const parsed: unknown = JSON.parse(value);
+            issue = undefined;
+            value = parsed;
+            inspect(value);
+        } catch {
+            /* Not JSON text; keep the original type error. */
+        }
+    }
+    if (issue?.keyword === 'nodes' || issue?.keyword === 'depth') return [issue];
+    const missing = missingFunctionInputs(schema, value).map(path => ({
+        path,
+        keyword: 'required',
+        message: 'Field is mandatory.',
+    }));
+    if (issue) {
+        const issuePath = JSON.stringify(issue.path);
+        if (!missing.some(item => JSON.stringify(item.path) === issuePath)) missing.push(issue);
+    }
+    return missing.length > 0
+        ? missing
+        : [{ path: [], keyword: 'contract', message: 'Value does not match the Function input contract.' }];
 }
 
 /** Preserve missing-field diagnostics used by MAIA's required-input analysis. */

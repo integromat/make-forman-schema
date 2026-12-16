@@ -248,7 +248,9 @@ describe('scoped Function input contracts', () => {
             );
             expect(result.valid).toBe(amount === 1);
             if (!result.valid)
-                expect(result.errors.some(error => error.domain === 'inputs' && error.path === 'data')).toBe(true);
+                expect(result.errors.some(error => error.domain === 'inputs' && error.path === 'data.amount')).toBe(
+                    true,
+                );
         }
     });
     it.each(['object', 'number', 'boolean', 'array'])('rejects definite text for a %s contract', async type => {
@@ -427,5 +429,244 @@ describe('scoped Function input contracts', () => {
         );
         expect(result.valid).toBe(true);
         expect(result.normalizedValues.default).toEqual({ data: value });
+    });
+    it('restores nested choices and mapping modes without generic field validation', async () => {
+        const choice: FormanSchemaField = {
+            name: 'kind',
+            type: 'select',
+            options: [
+                { value: 'a', label: 'A' },
+                { value: '', label: 'Empty string' },
+            ],
+        };
+        const input: FormanSchemaField = {
+            name: 'data',
+            type: 'collection',
+            functionInputSchema: {
+                type: 'object',
+                properties: {
+                    kind: { type: 'string', enum: ['a', ''] },
+                    enabled: { type: 'boolean' },
+                    note: { type: ['string', 'null'] },
+                    rows: { type: 'array', items: { type: 'object', properties: { kind: { type: 'string' } } } },
+                    choices: { type: 'array', items: { type: 'string' } },
+                },
+            },
+            spec: [
+                choice,
+                { name: 'enabled', type: 'boolean' },
+                // Generic required/text rules must not reject a contract-valid null.
+                { name: 'note', type: 'text', required: true },
+                { name: 'rows', type: 'array', spec: [choice] },
+                { name: 'choices', type: 'array', spec: choice },
+            ],
+        };
+        const data = {
+            kind: '',
+            enabled: '{{1.enabled}}',
+            note: null,
+            rows: [{ kind: 'a' }, { kind: '{{1.kind}}' }],
+            choices: ['a', '{{1.kind}}'],
+        };
+        const result = await validateForman({ data }, [input], {
+            ...options,
+            states: true,
+            schemas: true,
+            allowDynamicValues: true,
+        });
+        expect(result.valid).toBe(true);
+        expect(result.normalizedValues.default).toEqual({ data });
+        expect(result.states).toEqual({
+            default: {
+                data: {
+                    nested: {
+                        kind: { mode: 'chose', label: 'Empty string' },
+                        enabled: { mode: 'edit' },
+                        rows: {
+                            mode: 'chose',
+                            items: [{ kind: { mode: 'chose', label: 'A' } }, { kind: { mode: 'edit' } }],
+                        },
+                        choices: { mode: 'chose', items: [{ mode: 'chose', label: 'A' }, { mode: 'edit' }] },
+                    },
+                },
+            },
+        });
+        expect(result.schemas?.default?.[0]?.spec).toEqual(
+            expect.arrayContaining([
+                expect.objectContaining({ name: 'kind', type: 'select', validate: { enum: ['a', ''] } }),
+            ]),
+        );
+        expect(toJSONSchema(input, options)).toEqual(input.functionInputSchema);
+    });
+    it('restores RPC-generated controls in the expect alias and keeps whole-input mapping', async () => {
+        const input: FormanSchemaField = {
+            name: 'data',
+            type: 'collection',
+            functionInputSchema: { type: 'object' },
+            spec: [{ name: 'kind', type: 'select', options: [{ value: 'a', label: 'A' }] }],
+        };
+        for (const data of [{ kind: 'a' }, '{{1.input}}']) {
+            const requests: string[] = [];
+            const result = await validateFormanWithDomains(
+                {
+                    default: {
+                        values: { functionId: 'FN2_1' },
+                        schema: [
+                            {
+                                name: 'functionId',
+                                type: 'function',
+                                options: { nested: { domain: 'expect', store: 'rpc://FunctionInputFieldsRPC' } },
+                            },
+                        ],
+                    },
+                    inputs: { values: { data }, schema: [], allowDynamicValues: true },
+                },
+                {
+                    ...options,
+                    states: true,
+                    schemas: true,
+                    domainAliases: { expect: 'inputs' },
+                    resolveRemote: async path => {
+                        requests.push(path);
+                        return path.startsWith('api://') ? [{ value: 'FN2_1' }] : [input];
+                    },
+                },
+            );
+            expect(result.valid).toBe(true);
+            expect(result.states).toEqual(
+                typeof data === 'string'
+                    ? {}
+                    : {
+                          inputs: { data: { nested: { kind: { mode: 'chose', label: 'A' } } } },
+                      },
+            );
+            expect(result.schemas?.inputs).toEqual(
+                expect.arrayContaining([
+                    expect.objectContaining({
+                        name: 'data',
+                        type: 'collection',
+                        functionInputSchema: { type: 'object' },
+                    }),
+                ]),
+            );
+            expect(requests).toHaveLength(2);
+        }
+    });
+    it.each([
+        [{ name: '', amount: 0 }, 'data.amount', 'Must be >= 1.'],
+        [{ name: 5, amount: 1 }, 'data.name', 'Must be of type string.'],
+        [{ name: '' }, 'data.amount', 'Field is mandatory.'],
+    ])('reports the failing path for structured and JSON-text inputs: %j', async (data, path, message) => {
+        for (const value of [data, JSON.stringify(data)]) {
+            const result = await validateForman({ data: value }, [field], options);
+            expect(result.valid).toBe(false);
+            expect(result.errors).toEqual([{ domain: 'default', path, message }]);
+        }
+    });
+    it.each([
+        [{ type: 'number', maximum: 3 }, 4, 'Must be <= 3.'],
+        [{ type: 'number', exclusiveMinimum: 1 }, 1, 'Must be > 1.'],
+        [{ type: 'number', exclusiveMaximum: 2 }, 2, 'Must be < 2.'],
+        [{ type: 'number', multipleOf: 2 }, 3, 'Must be a multiple of 2.'],
+        [{ type: 'string', minLength: 2 }, 'a', 'Must contain at least 2 characters.'],
+        [{ type: 'string', maxLength: 1 }, 'ab', 'Must contain at most 1 characters.'],
+        [{ type: 'array', minItems: 2 }, [], 'Must contain at least 2 items.'],
+        [{ type: 'array', maxItems: 1 }, [1, 2], 'Must contain at most 1 items.'],
+        [{ type: 'object', minProperties: 1 }, {}, 'Must contain at least 1 properties.'],
+        [{ type: 'object', maxProperties: 1 }, { a: 1, b: 2 }, 'Must contain at most 1 properties.'],
+        [{ const: 1 }, 2, 'Must equal the value specified by const.'],
+        [{ type: 'string', enum: ['a'] }, '0', 'Must be one of the values specified by enum.'],
+        [{ anyOf: [{ type: 'string' }, { type: 'number' }] }, false, 'Must match at least one anyOf alternative.'],
+        [
+            { oneOf: [{ type: 'number' }, { type: 'number', minimum: 0 }] },
+            1,
+            'Must match exactly one oneOf alternative.',
+        ],
+    ])('names the failed contract rule: %j', async (schema, data, message) => {
+        const result = await validateForman(
+            { data },
+            [{ name: 'data', type: 'any', functionInputSchema: schema } as FormanSchemaField],
+            options,
+        );
+        expect(result.valid).toBe(false);
+        expect(result.errors).toEqual([{ domain: 'default', path: 'data', message }]);
+    });
+    it('retains paths through arrays, references, allOf and additional properties', async () => {
+        const input: FormanSchemaField = {
+            name: 'data',
+            type: 'any',
+            functionInputSchema: {
+                type: 'array',
+                items: { $ref: '#/$defs/row' },
+                $defs: {
+                    row: {
+                        allOf: [
+                            {
+                                type: 'object',
+                                properties: { amount: { type: 'number', minimum: 1 } },
+                                additionalProperties: false,
+                            },
+                        ],
+                    },
+                },
+            } as FormanSchemaField['functionInputSchema'],
+        };
+        for (const [data, path, message] of [
+            [[{ amount: 0 }], 'data.0.amount', 'Must be >= 1.'],
+            [[{ extra: 0 }], 'data.0.extra', 'Additional properties are not allowed.'],
+        ] as const) {
+            const result = await validateForman({ data }, [input], options);
+            expect(result.errors).toEqual([{ domain: 'default', path, message }]);
+        }
+    });
+    it('reports the actual failure beside an accepted or unresolved union', async () => {
+        for (const kind of ['a', '{{1.kind}}']) {
+            const result = await validateForman(
+                { data: { kind, amount: 0 } },
+                [
+                    {
+                        ...field,
+                        functionInputSchema: {
+                            type: 'object',
+                            properties: {
+                                kind: { anyOf: [{ type: 'number' }, { type: 'string' }] },
+                                amount: { type: 'number', minimum: 1 },
+                            },
+                        },
+                    },
+                ],
+                { ...options, allowDynamicValues: true },
+            );
+            expect(result.errors).toEqual([{ domain: 'default', path: 'data.amount', message: 'Must be >= 1.' }]);
+        }
+    });
+    it('reports Core-compatible JSON node and depth limits separately', async () => {
+        const input: FormanSchemaField = { name: 'data', type: 'any', functionInputSchema: {} };
+        const atNodeLimit = Array.from({ length: 3333 }, () => ({ a: 1, b: 2 }));
+        expect((await validateForman({ data: atNodeLimit }, [input], options)).valid).toBe(true);
+        const overNodeLimit = [...atNodeLimit, 1];
+        const atDepthLimit = Array.from({ length: 63 }).reduce<unknown>(value => [value], 0);
+        expect((await validateForman({ data: atDepthLimit }, [input], options)).valid).toBe(true);
+        for (const [data, message] of [
+            [overNodeLimit, 'Function input exceeds the maximum of 10000 JSON nodes.'],
+            [[atDepthLimit], 'Function input exceeds the maximum JSON depth of 64.'],
+        ] as const) {
+            const result = await validateForman({ data }, [input], options);
+            expect(result.errors).toEqual([{ domain: 'default', path: 'data', message }]);
+        }
+    });
+    it('keeps IML quote handling unchanged while improving diagnostics', async () => {
+        for (const [amount, valid] of [
+            ["{{ifempty(1.a; it's)}}", false],
+            ['{{ifempty(1.a; "it\'s")}}', true],
+            ['{{1.amount}}{{2.amount}}', false],
+            ['{{1.amount}}', true],
+        ] as const) {
+            const result = await validateForman({ data: { name: '', amount } }, [field], {
+                ...options,
+                allowDynamicValues: true,
+            });
+            expect(result.valid).toBe(valid);
+        }
     });
 });
