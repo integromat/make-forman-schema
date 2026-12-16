@@ -1,3 +1,4 @@
+import { functionInputSchema } from './function-input.js';
 import { DATA_TABLE_ID_PATTERN } from './data-table-id';
 import { functionReferencePattern, MAX_FUNCTION_REFERENCE_LENGTH } from './function-reference';
 import type { JSONSchema7, JSONSchema7Definition, JSONSchema7TypeName } from 'json-schema';
@@ -33,11 +34,14 @@ export const EMPTY_OPTION_DESCRIPTION = 'Optional field, can be left empty.';
  * Context for schema conversion operations
  */
 export interface ConversionContext {
+    appName?: string;
     domain: string;
     /** Tail of parameters in nested selects, required to resolve RPC payloads */
     tail: string[];
     /** Path of parameters in nested collections */
     path: string[];
+    /** Path of the enclosing explicit domain root. */
+    domainRootPath?: string[];
     /** Domain roots */
     roots: Record<string, DomainRoot>;
     /**
@@ -255,6 +259,7 @@ function appendQueryString(path: string, domain: string, tail: string[]): string
 export function createDefaultContext(options?: FormanJsonSchemaOptions): ConversionContext {
     return {
         domain: 'default',
+        appName: options?.appName,
         tail: [],
         path: [],
         roots: {},
@@ -292,6 +297,48 @@ const compositeHandlers: Record<
  * @returns The equivalent JSON Schema field
  */
 export function toJSONSchemaInternal(field: FormanSchemaField, context: ConversionContext): JSONSchema7 {
+    const inputSchema = functionInputSchema(field, context.appName);
+    if (
+        inputSchema &&
+        (context.path.length === 0 ||
+            (context.domain === 'expect' && context.path.length === context.domainRootPath?.length))
+    ) {
+        // Put local definitions at the document root so references stay valid inside a module schema.
+        const schema = structuredClone(inputSchema);
+        const definitions = (schema as JSONSchema7 & { $defs?: Record<string, JSONSchema7> }).$defs;
+        if (definitions) {
+            context.definitions ??= {};
+            const prefix = `functionInput${Object.keys(context.definitions).length}_`;
+            const rewrite = (value: unknown): void => {
+                if (!value || typeof value !== 'object') return;
+                if (Array.isArray(value)) {
+                    value.forEach(rewrite);
+                    return;
+                }
+                const object = value as Record<string, unknown>;
+                if (typeof object.$ref === 'string' && object.$ref.startsWith('#/$defs/')) {
+                    object.$ref = `#/definitions/${prefix}${object.$ref.slice('#/$defs/'.length)}`;
+                }
+                for (const key of ['properties', '$defs']) {
+                    const children = object[key];
+                    if (children && typeof children === 'object') Object.values(children).forEach(rewrite);
+                }
+                for (const key of ['items', 'additionalProperties', 'allOf', 'anyOf', 'oneOf']) rewrite(object[key]);
+            };
+            rewrite(schema);
+            for (const [name, definition] of Object.entries(definitions))
+                context.definitions[prefix + name] = definition;
+            delete (schema as JSONSchema7 & { $defs?: unknown }).$defs;
+        }
+        // The enclosing document uses draft 7. Functions use the compatible subset of 2020-12.
+        delete schema.$schema;
+        return {
+            ...schema,
+            ...(field.label && !schema.title ? { title: field.label } : {}),
+            ...(field.help && !schema.description ? { description: field.help } : {}),
+        };
+    }
+
     // Resolve the field type through casing and aliases; undefined means missing or unrecognized.
     const canonicalType = resolveFormanFieldType(field.type);
 
@@ -466,6 +513,7 @@ function handleCollectionType(field: FormanSchemaField, result: JSONSchema7, con
         const subSchema = toJSONSchemaInternal(subField, {
             ...context,
             domain: (field['x-domain-root'] as string) || context.domain,
+            domainRootPath: field['x-domain-root'] ? collectionPath : context.domainRootPath,
             tail: tail || context.tail,
             path: collectionPath,
             addConditionalFields: (name: string, value: FormanSchemaValue, nested: JSONSchema7 | string) => {

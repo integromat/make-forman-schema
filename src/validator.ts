@@ -1,3 +1,11 @@
+import {
+    functionInputSchema,
+    hasFunctionInputMapping,
+    hasUnsupportedFunctionInput,
+    matchesFunctionInput,
+    functionInputIssues,
+    resolveFunctionInput,
+} from './function-input.js';
 import { isDataTableId } from './data-table-id';
 import { isFunctionReference } from './function-reference';
 import type { JSONSchema7 } from 'json-schema';
@@ -63,6 +71,7 @@ function unresolvedOptionIsTolerable(field: FormanSchemaField, root: DomainRoot,
  * Context for schema validation operations
  */
 export interface ValidationContext {
+    appName?: string;
     /** Current domain */
     domain: string;
     /** Domain roots */
@@ -338,6 +347,7 @@ export async function validateFormanWithDomainsInternal(
                     });
                 },
                 validateJson: options?.validateJson,
+                appName: options?.appName,
             },
         );
         errors.push(...result.errors);
@@ -430,6 +440,38 @@ export async function validateFormanWithDomainsInternal(
 
 const MSG_FIELD_TYPE_REQUIRED = 'Field type is required.';
 
+/** Collect display states from generated Function controls without generic coercion or validation. */
+function functionInputStates(
+    field: FormanSchemaField,
+    value: unknown,
+    path: (string | number)[],
+): DomainRoot['fieldStates'] {
+    if (containsIMLExpression(value)) {
+        return isEditableType(field.type) ? [{ path, state: { mode: 'edit' } }] : [];
+    }
+    if (field.type === 'collection' && isObject<Record<string, unknown>>(value) && Array.isArray(field.spec)) {
+        return field.spec.flatMap(child =>
+            child.name && Object.hasOwn(value, child.name)
+                ? functionInputStates(child, value[child.name], [...path, child.name])
+                : [],
+        );
+    }
+    if (field.type === 'array' && Array.isArray(value) && field.spec) {
+        const itemField: FormanSchemaField = Array.isArray(field.spec)
+            ? { type: 'collection', spec: field.spec }
+            : field.spec;
+        return value.flatMap((item, index) => functionInputStates(itemField, item, [...path, index]));
+    }
+    if (['select', 'radio', 'list'].includes(field.type)) {
+        const options = isObject<FormanSchemaExtendedOptions>(field.options) ? field.options.store : field.options;
+        const item = Array.isArray(options)
+            ? findValueInSelectOptions(field, value, options as FormanSchemaSelectOptionsStore)
+            : undefined;
+        if (item?.label) return [{ path, state: { mode: 'chose', label: item.label } }];
+    }
+    return [];
+}
+
 /**
  * Validates a Forman value against a schema
  * @param value The value to validate
@@ -480,18 +522,21 @@ async function validateFormanValue(
     // Normalize field type (handle prefixed types)
     const normalizedField = normalizeFormanFieldType(field);
 
-    // Same fillable predicate as BlueprintValidator's `useDefaults` (and the builder UI it cites),
-    // hence `=== undefined` rather than `== null`: an explicit `null` stays a provided value. A
-    // `null`/`''` default could not satisfy a required check, and on an optional field it is
-    // indistinguishable from the omission itself.
+    const inputSchema =
+        context.path.length === 1 &&
+        (context.domain === (context.domainAliases.expect ?? 'expect') || context.domain === 'default')
+            ? functionInputSchema(normalizedField, context.appName)
+            : undefined;
+    // Function contracts distinguish omitted input from provided null/empty strings.
+    // Other fields retain Blueprint's existing fillable predicate.
     if (
         context.fillDefaults != null &&
         !context.suppressRequired &&
-        (value === undefined || value === '') &&
+        (value === undefined || (!inputSchema && value === '')) &&
         (context.fillDefaults === 'always' || normalizedField.required)
     ) {
         const fillable = normalizedField.default;
-        if (fillable != null && fillable !== '') {
+        if (inputSchema ? fillable !== undefined : fillable != null && fillable !== '') {
             // `default` is typed as a primitive, but schemas are JSON at source: a runtime object or
             // array default is cloned so the result never aliases the schema's own default instance.
             const filled =
@@ -499,6 +544,71 @@ async function validateFormanValue(
             value = filled;
             context.roots[context.domain]!.appliedDefaults.push({ path: [...context.path], value: filled });
         }
+    }
+
+    if (inputSchema) {
+        if (value === undefined) {
+            return {
+                valid: !normalizedField.required || !!context.suppressRequired,
+                errors:
+                    normalizedField.required && !context.suppressRequired
+                        ? [{ domain: context.domain, path: context.path.join('.'), message: 'Field is mandatory.' }]
+                        : [],
+                warnings: [],
+            };
+        }
+        const hasMapping = hasFunctionInputMapping(value, containsIMLExpression);
+        if (hasMapping && (normalizedField.mappable === false || !context.roots[context.domain]!.allowDynamicValues)) {
+            return {
+                valid: false,
+                errors: [
+                    {
+                        domain: context.domain,
+                        path: context.path.join('.'),
+                        message: 'Value contains prohibited IML expression.',
+                    },
+                ],
+                warnings: [],
+            };
+        }
+        const resolvedInput = resolveFunctionInput(inputSchema as Record<string, unknown>, value, hasMapping);
+        const unsupportedProperty = hasUnsupportedFunctionInput(inputSchema as Record<string, unknown>, value);
+        const valid =
+            !unsupportedProperty &&
+            matchesFunctionInput(
+                inputSchema as Record<string, unknown>,
+                resolvedInput,
+                hasMapping ? item => typeof item === 'string' && containsIMLExpression(item) : undefined,
+            );
+        if (valid) {
+            for (const state of functionInputStates(normalizedField, resolvedInput, context.path)) {
+                context.roots[context.domain]!.fieldStates.push(state);
+            }
+        }
+        const issues = valid
+            ? []
+            : unsupportedProperty
+              ? [
+                    {
+                        path: [],
+                        message:
+                            'Functions do not support these property names: __proto__, constructor, prototype, __super__.',
+                    },
+                ]
+              : functionInputIssues(
+                    inputSchema as Record<string, unknown>,
+                    resolvedInput,
+                    hasMapping ? item => typeof item === 'string' && containsIMLExpression(item) : undefined,
+                );
+        return {
+            valid,
+            errors: issues.map(issue => ({
+                domain: context.domain,
+                path: [...context.path, ...issue.path].join('.'),
+                message: issue.message,
+            })),
+            warnings: [],
+        };
     }
 
     if (normalizedField.required && !context.suppressRequired && (value == null || value === '')) {

@@ -11,6 +11,7 @@ TypeScript library for converting and validating **Forman Schema** (Make's inter
 - `src/forman.ts` — `toJSONSchema` conversion
 - `src/json.ts` — `toFormanSchema` conversion
 - `src/validator.ts` — validation engine
+- `src/function-input.ts` — app-scoped Function input contracts, JSON admission, and mapping-aware checks
 - `src/edges.ts` — `fieldEdges` / `activeFieldEdges`, the normalized reading of how a field reveals children
 - `src/utils.ts` — shared helpers
 - `src/composites/` — composite field type handlers (`udtspec.ts`, `udttype.ts`) used by forman, json, and validator
@@ -91,6 +92,8 @@ Entry: `toJSONSchemaInternal(field, context)`. Dispatches by type to `handleColl
 `validateFormanWithDomainsInternal` is the core; it builds a `roots` map per domain then calls `validateFormanValue` recursively. Handlers: `handleCollectionType`, `handleArrayType`, `handleSelectType`, `handleFilterType`, `handlePathType`, `handlePrimitiveType`, `handleNestedFields`, `handleBooleanNestedFields`. `resolveRemote` is wrapped into a closure that merges `context.tail` into the `data` argument.
 
 `validateForman` always wraps to a single `default` domain. Result type: `{ valid, errors[], warnings[], states?, schemas?, resolvedSchemas?, normalizedValues, appliedDefaults }` (`FormanNormalizedValidationResult`; `normalizedValues`/`appliedDefaults` are always present on entry-point results — without fills they echo the input values / an empty list). `warnings` do not affect `valid`. `states` populated only when `options.states === true` AND no errors. `schemas` populated only when `options.schemas === true` AND no errors — returns resolved field definitions per domain. `resolvedSchemas` is the same data as `schemas` but present on the failure path too, so a rejection can name remote-resolved fields the caller never saw.
+
+**Function input contracts:** only `make-functions-2` input roots (`data`/`mappedData`) use `functionInputSchema`. Conversion follows the declared `expect` domain root; validation honors its domain alias. Function defaults fill only omitted values, preserving explicit null and empty strings. Mapped contract checks distinguish definite matches from unresolved values so unrelated mappings cannot bypass `oneOf`. Shared IML parsing is unchanged.
 
 **Default filling** (`options.fillDefaults: 'requiredOnly' | 'always'`, off by default; contract in the `FormanValidationOptions` JSDoc): the substitution happens just before the mandatory check in `validateFormanValue` — an `undefined` or `''` value with a non-`null`/`''` default fills (BlueprintValidator's `useDefaults` predicate and modes; explicit `null` stays a provided value). `'requiredOnly'` fills required fields only; `'always'` fills omitted optional fields too. The filled value flows through the rest of the walk and defaults under an armed nested branch fill recursively, `rpc://`-resolved specs included. Nothing fills under `suppressRequired` (inactive branches). Fills are recorded per domain root (`DomainRoot.appliedDefaults`, raw path segments); the result exposes `appliedDefaults` (dot-joined paths, matching error paths) and `normalizedValues`, built with `setValueAtPath` (`src/utils.ts`, copy-on-write along the path; inputs never mutated). Both are present on success and failure, since a filled default can arm requirements the caller still has to repair.
 
