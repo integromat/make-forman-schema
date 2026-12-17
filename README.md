@@ -2,6 +2,19 @@
 
 Conversion and validation utilities for Forman Schema.
 
+## v2.6.0 — Function input contracts
+
+Opt-in conversion and validation for generated input fields in the native `make-functions-2` app.
+
+- `functionInputSchema` supplies the contract for `data` and `mappedData`, preserving JSON value types,
+  explicit nulls, empty strings, and supported mappings.
+- Nested selections retain their labels and mapping modes in restore states, including array items.
+- Validation errors identify the failing property and rule, with specific errors for the Function service's
+  10,000-node and depth-64 input limits. Reserved property names remain unsupported.
+
+**Upgrading:** pass `appName: 'make-functions-2'` to conversion and validation to enable this behavior.
+Other apps and callers that omit `appName` retain existing behavior. Shared IML parsing is unchanged.
+
 ## v2.5.0 — `datastore` fields take a Data tables UUID
 
 Once an organization's data stores have moved to Data tables, a `datastore` field can hold a table's UUID: a migrated
