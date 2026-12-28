@@ -771,6 +771,7 @@ async function handleCollectionType(
                         spec.unshift(...resolved);
                         continue;
                     } else {
+                        if (!resolved) continue;
                         subField = resolved;
                     }
                 } catch (error) {

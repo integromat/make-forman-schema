@@ -55,6 +55,14 @@ describe('Loose app schemas (MAIA-1706)', () => {
         });
     });
 
+    it.each([null, undefined])('skips a remote field list that resolves to %s', async resolved => {
+        const result = await validateForman({ t: 'x' }, ['rpc://fields', text] as never, {
+            resolveRemote: async () => resolved,
+        });
+
+        expect(result).toMatchObject({ valid: true, errors: [], warnings: [] });
+    });
+
     it('keeps an rpc:// entry of a spec as it is in the returned schemas', async () => {
         const spec = ['rpc://fields', text] as unknown as FormanSchemaField[];
         const field: FormanSchemaField = { name: 'c', type: 'collection', spec };
