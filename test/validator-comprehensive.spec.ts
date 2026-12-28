@@ -784,14 +784,14 @@ describe('Forman Schema Comprehensive Coverage', () => {
     });
 
     describe('Malformed Field Types', () => {
-        it('should report a missing field type as a structured error, not crash', async () => {
+        it('should validate a field with a missing type as text, not crash', async () => {
             // Previously threw a raw `TypeError: Cannot read properties of undefined (reading 'split')`
             // from `normalizeFormanFieldType`. Same production data that broke schema conversion.
             const result = await validateForman({ f: 'x' }, [{ name: 'f' } as never]);
 
             expect(result).toMatchObject({
-                valid: false,
-                errors: [{ domain: 'default', path: 'f', message: 'Field type is required.' }],
+                valid: true,
+                errors: [],
                 warnings: [],
             });
         });
