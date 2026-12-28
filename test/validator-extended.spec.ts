@@ -1488,13 +1488,19 @@ describe('Forman Schema Extended Validation', () => {
             });
         });
 
-        it('should still reject a field with neither name nor type as malformed', async () => {
+        it('should skip a field with neither name nor type and warn about it', async () => {
             const formanSchema = [{} as never, { name: 'rows', type: 'text' }];
 
             expect(await validateForman({ rows: 'a' }, formanSchema)).toMatchObject({
-                valid: false,
-                errors: [{ domain: 'default', path: '', message: 'Field type is required.' }],
-                warnings: [],
+                valid: true,
+                errors: [],
+                warnings: [
+                    {
+                        domain: 'default',
+                        path: '',
+                        message: "Schema declares a field without a name (type 'text'); it was skipped.",
+                    },
+                ],
             });
         });
     });

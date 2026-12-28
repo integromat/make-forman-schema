@@ -181,7 +181,9 @@ function clampFieldForSchema(field: FormanSchemaField): FormanSchemaField {
     }
     if (field.spec != null) {
         clamped.spec = Array.isArray(field.spec)
-            ? field.spec.map(clampFieldForSchema)
+            ? field.spec
+                  .filter(child => child != null)
+                  .map(child => (typeof child === 'string' ? child : clampFieldForSchema(child)))
             : clampFieldForSchema(field.spec);
     }
     // Generate validate.enum for select fields with inline array options (only if not already set)
@@ -438,8 +440,6 @@ export async function validateFormanWithDomainsInternal(
     };
 }
 
-const MSG_FIELD_TYPE_REQUIRED = 'Field type is required.';
-
 /** Collect display states from generated Function controls without generic coercion or validation. */
 function functionInputStates(
     field: FormanSchemaField,
@@ -503,21 +503,8 @@ async function validateFormanValue(
         };
     }
 
-    // A field with no type at all is a malformed schema. Report it as a structured error rather
-    // than letting `normalizeFormanFieldType` crash on `field.type.split(':')`.
-    if (!field.type) {
-        return {
-            valid: false,
-            errors: [
-                {
-                    domain: context.domain,
-                    path: context.path.join('.'),
-                    message: MSG_FIELD_TYPE_REQUIRED,
-                },
-            ],
-            warnings: [],
-        };
-    }
+    // The editor renders a field with no type as a text input.
+    if (!field.type) field = { ...field, type: 'text' };
 
     // Normalize field type (handle prefixed types)
     const normalizedField = normalizeFormanFieldType(field);
@@ -739,28 +726,18 @@ async function validateFormanValue(
  * A schema field with no `name` is a defect of the schema, not of the value, so it is skipped rather
  * than failing the whole object (MAIA-1317 — Google Sheets' `addMultipleRows` ships a nameless
  * `{ type: 'hidden' }`). Hidden: silent, it is an ordinary no-op. Any other type: a warning, so the
- * defect stays visible. No type at all: not a nameless field but a malformed one, and it keeps the
- * same error `validateFormanValue` reports for a named typeless field.
+ * defect stays visible.
  */
 function skipNamelessField(
     field: FormanSchemaField,
     context: ValidationContext,
-    errors: FormanValidationResult['errors'],
     warnings: FormanValidationResult['warnings'],
 ): void {
-    if (!field.type) {
-        errors.push({
-            domain: context.domain,
-            path: context.path.join('.'),
-            message: MSG_FIELD_TYPE_REQUIRED,
-        });
-        return;
-    }
     if (field.type === 'hidden') return;
     warnings.push({
         domain: context.domain,
         path: context.path.join('.'),
-        message: `Schema declares a field without a name (type '${field.type}'); it was skipped.`,
+        message: `Schema declares a field without a name (type '${field.type || 'text'}'); it was skipped.`,
     });
 }
 
@@ -816,7 +793,7 @@ async function handleCollectionType(
                 continue;
             }
             if (!subField.name) {
-                skipNamelessField(subField, context, errors, warnings);
+                skipNamelessField(subField, context, warnings);
                 continue;
             }
             if (context.strict && !seen.has(subField.name)) seen.add(subField.name);
@@ -832,11 +809,12 @@ async function handleCollectionType(
                 path: [...path, subField.name],
                 validateNestedFields: async (fields: FormanSchemaField[], context: ValidationContext) => {
                     for (const subField of fields) {
+                        if (!subField) continue;
                         if (isVisualType(subField.type)) {
                             continue;
                         }
                         if (!subField.name) {
-                            skipNamelessField(subField, context, errors, warnings);
+                            skipNamelessField(subField, context, warnings);
                             continue;
                         }
                         if (context.strict && !seen.has(subField.name)) seen.add(subField.name);

@@ -486,7 +486,7 @@ function handleCollectionType(field: FormanSchemaField, result: JSONSchema7, con
             return;
         }
 
-        if (isVisualType(subField.type)) {
+        if (!subField || isVisualType(subField.type)) {
             return;
         }
 
